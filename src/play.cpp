@@ -8,6 +8,8 @@
 #include<fstream>
 #include<string>
 #include <tuple>
+#include <cstring>
+#include <unordered_map>
 
 
 Play::Play(std::string filename, bool disproof, bool talky, Args* args_):talky(talky),tree(args_){
@@ -270,4 +272,178 @@ std::tuple<Board,int,int> Play::play_with_solution(Board base_board, int row0, i
     std::cout<<"[END]\n";
     
     return std::make_tuple(act_node->get_board(), -1, -1);
+}
+
+// ============================================
+//       PLAY A SOLUTION FILE TO THE END
+// ============================================
+// --test <file>: the solver plays the attacker from the solution file, the user plays the
+// defender. Unlike play_with_solution_split this needs no other file and does not stop
+// where the file stops: from there on the attacker's moves come from a PN search.
+//
+// A file may be cut on purpose. A record with the leaf mark (byte 25 set to 1, which is
+// padding of Board) is not continued in the file: the solver's search proves it. See
+// test/verify.cpp, which checks a whole file; here only the positions of one game are used.
+namespace{
+    // How a record is covered
+    enum {NOT_KNOWN = -1, NOT_COVERED = 0, BY_LEAF_MARK = 1, BY_FILE_OR_SEARCH = 2};
+    struct SolutionRecord{
+        bool leaf;
+        int covered;
+    };
+    typedef std::unordered_map<Board, SolutionRecord, Board_Hash> Solution;
+
+    // Does the file hold an attacker strategy from b, leaf marks taken for granted?
+    bool covered(const Board& b, Solution& sol){
+        const std::vector<Line_info>& lines = PNS::heuristic.all_linesinfo;
+        if(b.white_win(lines)) return true;
+        auto it = sol.find(b);
+        if(it == sol.end()) return false;
+        if(it->second.covered != NOT_KNOWN) return it->second.covered != NOT_COVERED;
+
+        bool leaf = it->second.leaf;
+        bool ok = false;
+        board_int valids = b.get_valids_without_ondegree(lines);
+        if(b.node_type == OR){
+            for(int i=0;i<ACTION_SIZE && !ok;i++){
+                if(!(valids & (1ULL << i))) continue;
+                Board child(b, i, 1);
+                PNS::simplify_board(child);
+                ok = covered(child, sol);
+            }
+        }
+        else{
+            ok = !b.heuristic_stop(lines) && valids != 0;
+            for(int i=0;i<ACTION_SIZE && ok;i++){
+                if(!(valids & (1ULL << i))) continue;
+                Board child(b, i, -1);
+                PNS::simplify_board(child);
+                ok = covered(child, sol);
+            }
+        }
+        sol.find(b)->second.covered = ok ? BY_FILE_OR_SEARCH : (leaf ? BY_LEAF_MARK : NOT_COVERED);
+        return ok || leaf;
+    }
+
+    // The attacker's move in b: a win on the board if there is one, else a covered child
+    int covered_move(const Board& b, Solution& sol){
+        const std::vector<Line_info>& lines = PNS::heuristic.all_linesinfo;
+        board_int valids = b.get_valids_without_ondegree(lines);
+        int found = -1;
+        for(int i=0;i<ACTION_SIZE;i++){
+            if(!(valids & (1ULL << i))) continue;
+            Board child(b, i, 1);
+            PNS::simplify_board(child);
+            if(child.white_win(lines)) return i;
+            if(found == -1 && covered(child, sol)) found = i;
+        }
+        return found;
+    }
+}
+
+void Play::play_solution_file(std::string filename, Args* args){
+    const std::vector<Line_info>& lines = PNS::heuristic.all_linesinfo;
+    const int leaf_limit = 400000;    // states of the search of a leaf record, as in VERIFY
+    const int search_limit = 5000000; // states of a search anywhere else
+
+    // === Read the records ===
+    Solution sol;
+    std::ifstream file(filename.c_str(), std::ifstream::in | std::ifstream::binary);
+    if(!file.is_open()){
+        std::cout<<"File not found: "<<filename<<std::endl;
+        return;
+    }
+    char buf[sizeof(Board)+2*sizeof(int)];
+    while(file.read(buf, sizeof(buf))){
+        Board b;
+        int pn;
+        memcpy((void*) &b, buf, sizeof(Board));
+        memcpy(&pn, buf+sizeof(Board), sizeof(int));
+        if(pn != 0) continue;
+        bool leaf = (buf[25] == 1);
+        auto it = sol.find(b);
+        if(it == sol.end()) sol[b] = {leaf, NOT_KNOWN};
+        else if(leaf) it->second.leaf = true;
+    }
+    printf("Solution file %s: %zu records\n", filename.c_str(), sol.size());
+
+    Board board;
+    if(!covered(board, sol)){
+        printf("The file holds no strategy from the empty board. Was it made for this board (%dx%d) and this 2-line configuration?\n", ROW, COL);
+        return;
+    }
+    std::cout<<"You are the defender (x), the solver plays the attacker (o) from the file.\n";
+    std::cout<<"Enter a move as: row col. The board shown is the solver's simplified board:\n";
+    std::cout<<"forced replies are played at once, and cells that can no longer be part of a\n";
+    std::cout<<"line are shown as x, stones on them included.\n";
+    display(board, true);
+
+    // The solver's PN search on b alone; the positions of a proof are kept as covered
+    auto prove = [&sol, args](const Board& b, int limit){
+        std::cout<<"The file stops here, searching... "<<std::flush;
+        PNS search(args);
+        PNSNode* node = new PNSNode(b, args);
+        search.init_PN_search(node);
+        while(node->pn*node->dn != 0 && search.total_state_size < limit){
+            search.PN_search(node, false);
+        }
+        printf("%d states\n", search.total_state_size);
+        if(node->pn != 0) return false;
+        for(auto& state: search.states){
+            if(state.second->pn == 0) sol[state.second->get_board()] = {true, BY_FILE_OR_SEARCH};
+        }
+        return true;
+    };
+
+    // === Play ===
+    while(!PNS::game_ended(board)){
+        int act = -1;
+        if(board.node_type == OR){
+            // A leaf record is proven before the attacker steps onto it. One that the search
+            // does not prove is dropped and the next covered move is tried: a file made for
+            // another version of the solver can hold such records.
+            while((act = covered_move(board, sol)) != -1){
+                Board child(board, act, 1);
+                PNS::simplify_board(child);
+                auto it = sol.find(child);
+                if(it == sol.end() || it->second.covered != BY_LEAF_MARK) break;
+                if(prove(child, leaf_limit)) break;
+                sol.find(child)->second.covered = NOT_COVERED;
+            }
+            if(act == -1){
+                // Not covered by the file (any more): the last resort is a search from here
+                if(prove(board, search_limit)) act = covered_move(board, sol);
+                if(act == -1){
+                    std::cout<<"The search did not prove this position.\n";
+                    return;
+                }
+            }
+            printf("Attacker: %d %d\n", act%ROW, act/ROW);
+        }
+        else{
+            board_int valids = board.get_valids_without_ondegree(lines);
+            while(act == -1){
+                std::cout<<"Your move (row col, q to quit): "<<std::flush;
+                std::string line;
+                if(!std::getline(std::cin, line) || line.find('q') != std::string::npos) return;
+                std::stringstream input(line);
+                int row, col;
+                if(!(input>>row>>col) || row < 0 || row >= (int)ROW || col < 0 || col >= (int)COL){
+                    printf("Two numbers please: row (0-%d) and column (0-%d).\n", ROW-1, COL-1);
+                }
+                else if(!(valids & (1ULL << (col*ROW+row)))){
+                    std::cout<<"Not a move here: the cell is taken, or no line through it is still open.\n";
+                }
+                else act = col*ROW+row;
+            }
+            printf("Defender: %d %d\n", act%ROW, act/ROW);
+        }
+
+        Board next(board, act, get_player(board.node_type));
+        PNS::simplify_board(next);
+        display(next, true, {act});
+        board = next;
+    }
+    if(board.white_win(lines)) std::cout<<"[END] The attacker has completed a line.\n";
+    else std::cout<<"[END]\n";
 }

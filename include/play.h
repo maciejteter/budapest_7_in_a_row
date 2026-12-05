@@ -21,6 +21,7 @@ public:
     void set_human_player(int p){ human_player = p;}
     static void read_solution(std::string filename, PNS& mytree);
     static NodeType choose_problem(Board& board, int& player, Args* args);
+    static void play_solution_file(std::string filename, Args* args);
 
 
 

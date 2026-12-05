@@ -62,6 +62,7 @@ struct Args{
     bool talky = true;
     bool play = false;
     bool test = false;
+    std::string test_file = ""; // --test <file>: the solution file to play
     bool disproof = false;
     bool show_lines = false;
     bool PNS_square = false;
