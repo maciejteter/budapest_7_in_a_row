@@ -32,6 +32,9 @@ add_executable(AMOBA_DEBUG test/main.cpp)
 
 add_executable(TEST test/test.cpp)
 
+# Checker for solution files, see the head of test/verify.cpp
+add_executable(VERIFY test/verify.cpp)
+
 file(GLOB NAUTY_FILES external/nauty27r1/nauty.c external/nauty27r1/nautil.c external/nauty27r1/naugraph.c external/nauty27r1/schreier.c external/nauty27r1/naurng.c)
 add_library(nauty ${NAUTY_FILES})
 add_executable(NAUTY test/nauty.cpp)
@@ -47,4 +50,5 @@ target_link_libraries(AMOBA amoba)
 target_link_libraries(DEV amoba)
 target_link_libraries(AMOBA_DEBUG amoba)
 target_link_libraries(TEST amoba)
+target_link_libraries(VERIFY amoba)
 target_link_libraries(NAUTY amoba nauty)
